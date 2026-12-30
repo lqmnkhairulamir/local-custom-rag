@@ -1,0 +1,266 @@
+name: local-rag-5757
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-rag_db}
+      POSTGRES_USER: ${POSTGRES_USER:-rag_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-rag_password}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-rag_user} -d ${POSTGRES_DB:-rag_db}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - tunnel-network-langchain
+
+  llama-chat:
+    image: ghcr.io/ggml-org/llama.cpp:server-cuda
+    restart: unless-stopped
+    gpus: all
+    volumes:
+      - ./models/Gemma4-12B-IT-QAT:/models:ro
+    command:
+      - --model
+      - /models/gemma-4-12b-it-qat-q4_0.gguf
+      - --mmproj
+      - /models/mmproj-gemma-4-12b-it-qat-q4_0.gguf
+      - --alias
+      - gemma-4-12b-it-qat
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - --ctx-size
+      - ${CHAT_CONTEXT_TOKENS:-16384}
+      - --parallel
+      - "1"
+      - --n-gpu-layers
+      - ${LLAMA_CHAT_GPU_LAYERS:-99}
+      - --flash-attn
+      - "on"
+      - --cache-type-k
+      - q8_0
+      - --cache-type-v
+      - q8_0
+      - --jinja
+      - --reasoning
+      - "off"
+      - --no-context-shift
+      - --no-webui
+      - --sleep-idle-seconds
+      - ${LLAMA_SLEEP_IDLE_SECONDS:-180}
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:8080/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks:
+      - tunnel-network-langchain
+
+  llama-embed:
+    image: ghcr.io/ggml-org/llama.cpp:server-cuda
+    restart: unless-stopped
+    gpus: all
+    volumes:
+      - ./models/EmbeddingGemma-2:/models:ro
+    command:
+      - --model
+      - /models/embeddinggemma-2-Q8_0.gguf
+      - --alias
+      - embeddinggemma-2
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - --embeddings
+      - --pooling
+      - mean
+      - --embd-normalize
+      - "2"
+      - --ctx-size
+      - "2048"
+      - --parallel
+      - "1"
+      - --n-gpu-layers
+      - ${LLAMA_EMBED_GPU_LAYERS:-99}
+      - --no-webui
+      - --sleep-idle-seconds
+      - ${LLAMA_SLEEP_IDLE_SECONDS:-180}
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:8080/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    networks:
+      - tunnel-network-langchain
+
+  llama-decision:
+    image: ghcr.io/ggml-org/llama.cpp:server-cuda
+    restart: unless-stopped
+    gpus: all
+    volumes:
+      - ./models/VLLM-D3-Mini:/models:ro
+    command:
+      - --model
+      - /models/vllm-d3-mini-Q4_K_M.gguf
+      - --mmproj
+      - /models/mmproj-vllm-d3-mini-BF16.gguf
+      - --alias
+      - vllm-d3-mini
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - --ctx-size
+      - ${D3_MINI_CTX_SIZE:-16384}
+      - --parallel
+      - "1"
+      - --n-gpu-layers
+      - ${LLAMA_DECISION_GPU_LAYERS:-99}
+      - --flash-attn
+      - "on"
+      - --cache-type-k
+      - q8_0
+      - --cache-type-v
+      - q8_0
+      - --jinja
+      - --reasoning
+      - "off"
+      - --no-context-shift
+      - --no-webui
+      - --batch-size
+      - ${D3_MINI_CTX_SIZE:-16384}
+      - --ubatch-size
+      - ${D3_MINI_CTX_SIZE:-16384}
+      - --cache-ram
+      - "1024"
+      - --image-min-tokens
+      - "1024"
+      - --sleep-idle-seconds
+      - ${LLAMA_SLEEP_IDLE_SECONDS:-180}
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:8080/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks:
+      - tunnel-network-langchain
+
+  chatbot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: local-rag-chatbot:latest
+    init: true
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5757/api/health', timeout=25)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:5757:5757"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      HOST: 0.0.0.0
+      PORT: 5757
+      ALLOWED_HOSTS: ${ALLOWED_HOSTS:-localhost,127.0.0.1,::1}
+      INTERNAL_HOSTS: ${INTERNAL_HOSTS:-chatbot,local-rag-5757}
+      ADMIN_USERNAME: ${ADMIN_USERNAME}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD}
+      SESSION_TTL_HOURS: ${SESSION_TTL_HOURS:-336}
+      REGISTRATION_ENABLED: ${REGISTRATION_ENABLED:-true}
+      SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-true}
+      PASSWORD_ITERATIONS: ${PASSWORD_ITERATIONS:-600000}
+      LOGIN_MAX_ATTEMPTS: ${LOGIN_MAX_ATTEMPTS:-5}
+      LOGIN_LOCK_MINUTES: ${LOGIN_LOCK_MINUTES:-15}
+      LLAMA_CHAT_URL: ${LLAMA_CHAT_URL:-http://llama-chat:8080}
+      LLAMA_EMBED_URL: ${LLAMA_EMBED_URL:-http://llama-embed:8080}
+      LLAMA_DECISION_URL: ${LLAMA_DECISION_URL:-http://llama-decision:8080}
+      LLAMA_API_KEY: ${LLAMA_API_KEY:-local-llama-cpp}
+      CHAT_MODEL: ${CHAT_MODEL:-gemma-4-12b-it-qat}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-embeddinggemma-2}
+      DECISION_MODEL: ${DECISION_MODEL:-vllm-d3-mini}
+      CHAT_REASONING: ${CHAT_REASONING:-false}
+      PGVECTOR_DSN: ${PGVECTOR_DSN:-postgresql://rag_user:rag_password@postgres:5432/rag_db}
+      PGVECTOR_COLLECTION: ${PGVECTOR_COLLECTION:-local_rag_embeddinggemma2_v1}
+      JEV_ENABLED: ${JEV_ENABLED:-true}
+      OCR_DEVICE: cpu
+      OCR_PDF_MODE: ${OCR_PDF_MODE:-text}
+      OCR_CPU_THREADS: ${OCR_CPU_THREADS:-4}
+      OCR_MODEL: ${OCR_MODEL:-gemma-4-12b-it-qat}
+      OCR_PAGE_TIMEOUT_SECONDS: ${OCR_PAGE_TIMEOUT_SECONDS:-120}
+      DECISION_OCR_ENABLED: ${DECISION_OCR_ENABLED:-false}
+      DECISION_OCR_MIN: ${DECISION_OCR_MIN:-0.5}
+      DECISION_OCR_MAX_PAGES: ${DECISION_OCR_MAX_PAGES:-200}
+      DECISION_OCR_SAMPLE_CHARS: ${DECISION_OCR_SAMPLE_CHARS:-400}
+      DECISION_OCR_BATCH_PAGES: ${DECISION_OCR_BATCH_PAGES:-50}
+      STORAGE_DIR: /app/data
+      OCR_CACHE_DIR: /app/cache
+      DOCLING_CACHE_DIR: /app/cache/docling
+      HF_HOME: /app/cache/huggingface
+      FRONTEND_DIST: /app/frontend/dist
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-100}
+      MAX_PDF_PAGES: ${MAX_PDF_PAGES:-1000}
+      MAX_IMAGE_MEGAPIXELS: ${MAX_IMAGE_MEGAPIXELS:-40}
+      MAX_VISION_PAGES: ${MAX_VISION_PAGES:-8}
+      VISION_DESCRIPTION_MIN_CHARS: ${VISION_DESCRIPTION_MIN_CHARS:-200}
+      OCR_TIMEOUT_SECONDS: ${OCR_TIMEOUT_SECONDS:-1800}
+      TOP_K: ${TOP_K}
+      MAX_EVIDENCE: ${MAX_EVIDENCE}
+      CHAT_CONTEXT_TOKENS: ${CHAT_CONTEXT_TOKENS:-16384}
+      CHAT_AUTO_TITLE: ${CHAT_AUTO_TITLE:-true}
+      CHAT_TITLE_TIMEOUT_SECONDS: ${CHAT_TITLE_TIMEOUT_SECONDS:-20}
+      CHAT_BACKFILL_MODEL: ${CHAT_BACKFILL_MODEL:-true}
+      CHAT_BACKFILL_LIMIT: ${CHAT_BACKFILL_LIMIT:-50}
+      COSINE_SCORE_MIN: ${COSINE_SCORE_MIN:-0.2}
+      DECISION_RELEVANCE_MIN: ${DECISION_RELEVANCE_MIN:-0.2}
+      DECISION_TIMEOUT_SECONDS: ${DECISION_TIMEOUT_SECONDS:-120}
+      DECISION_MAX_RETRIES: ${DECISION_MAX_RETRIES:-2}
+    volumes:
+      - rag-data:/app/data
+      - ocr-cache:/app/cache
+    stop_grace_period: 45s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    networks:
+      tunnel-network-langchain:
+        aliases:
+          - local-rag-5757
+
+  cloudflare:
+    image: cloudflare/cloudflared:latest
+    container_name: cloudflared-tunnel-15
+    restart: unless-stopped
+    environment:
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN}
+    command: tunnel --no-autoupdate --protocol http2 run
+    depends_on:
+      chatbot:
+        condition: service_healthy
+    networks:
+      - tunnel-network-langchain
+
+networks:
+  tunnel-network-langchain:
+    driver: bridge
+
+volumes:
+  rag-data:
+  ocr-cache:
+  pgdata:
